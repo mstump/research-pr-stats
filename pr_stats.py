@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""GitHub PR and push-to-PR statistics collector.
+
+Usage:
+    uv run pr_stats.py --orgs my-org another-org --months 3
+"""
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import statistics
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+
+import keyring
+from dotenv import load_dotenv
+from github import Auth, Github, GithubException, GithubIntegration, GithubRetry
+from pyrate_limiter import Duration, Limiter, Rate
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.table import Table
+from tqdm import tqdm
+
+CALLS_PER_HOUR_DEFAULT = 4000
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(message)s",
+    datefmt="[%X]",
+    handlers=[RichHandler(show_path=False, rich_tracebacks=True)],
+)
+log = logging.getLogger("pr-stats")
+console = Console()
+
+
+# ---------------------------------------------------------------------------
+# Credentials
+# ---------------------------------------------------------------------------
+
+def get_github_token() -> str:
+    token = os.getenv("GITHUB_TOKEN")
+    if token:
+        return token
+
+    service = os.getenv("KEYRING_SERVICE", "github-pr-stats")
+    field = os.getenv("KEYRING_FIELD", "token")
+    token = keyring.get_password(service, field)
+    if token:
+        return token
+
+    raise SystemExit(
+        "No GitHub token found.\n"
+        "  Option 1: Set GITHUB_TOKEN in .env\n"
+        "  Option 2: Store in macOS Keychain, then set KEYRING_SERVICE and KEYRING_FIELD in .env\n"
+        f"  Currently looking in keychain service={service!r}, field={field!r}\n"
+        "  To store: python -c \"import keyring; keyring.set_password('github-pr-stats', 'token', 'ghp_...')\""
+    )
+
+
+def get_github_integration() -> GithubIntegration | None:
+    """Return a GithubIntegration if GitHub App credentials are configured, else None."""
+    app_id = os.getenv("GITHUB_APP_ID")
+    if not app_id:
+        return None
+
+    private_key = os.getenv("GITHUB_APP_PRIVATE_KEY")
+    if not private_key:
+        key_path = os.getenv("GITHUB_APP_PRIVATE_KEY_PATH")
+        if key_path:
+            try:
+                private_key = Path(key_path).read_text()
+            except OSError as e:
+                raise SystemExit(f"Cannot read GITHUB_APP_PRIVATE_KEY_PATH={key_path!r}: {e}") from e
+
+    if not private_key:
+        raise SystemExit(
+            "GITHUB_APP_ID is set but no private key found.\n"
+            "  Set GITHUB_APP_PRIVATE_KEY (PEM contents) or GITHUB_APP_PRIVATE_KEY_PATH (path to .pem file)."
+        )
+
+    return GithubIntegration(
+        auth=Auth.AppAuth(int(app_id), private_key),
+        per_page=100,
+        retry=GithubRetry(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint helpers
+# ---------------------------------------------------------------------------
+
+def checkpoint_default(orgs: list[str], months: int, include_archived: bool) -> Path:
+    key = ",".join(sorted(orgs)) + f":{months}:{include_archived}"
+    h = hashlib.sha1(key.encode()).hexdigest()[:8]
+    return Path(f".pr_stats_{h}.json")
+
+
+def checkpoint_load(path: Path, params: dict) -> tuple[dict, set[str]]:
+    """Return (monthly, completed_repos) from checkpoint, or empty state on mismatch/missing."""
+    if not path.exists():
+        return {}, set()
+    try:
+        data = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError) as e:
+        log.warning("Ignoring unreadable checkpoint %s: %s", path, e)
+        return {}, set()
+
+    if data.get("params") != params:
+        log.warning("Checkpoint params mismatch — starting fresh (delete %s to suppress)", path)
+        return {}, set()
+
+    monthly = {
+        ym: {
+            "pr_count": d["pr_count"],
+            "push_counts": d["push_counts"],
+            "authors": set(d.get("authors", [])),
+            "reviewers": set(d.get("reviewers", [])),
+        }
+        for ym, d in data.get("monthly", {}).items()
+    }
+    completed: set[str] = set(data.get("completed_repos", []))
+    log.info("Resuming from checkpoint %s — %d repo(s) already done", path, len(completed))
+    return monthly, completed
+
+
+def checkpoint_save(path: Path, params: dict, completed: set[str], monthly: dict) -> None:
+    data = {
+        "params": params,
+        "completed_repos": sorted(completed),
+        "monthly": {
+            ym: {
+                "pr_count": d["pr_count"],
+                "push_counts": d["push_counts"],
+                "authors": sorted(d.get("authors", set())),
+                "reviewers": sorted(d.get("reviewers", set())),
+            }
+            for ym, d in monthly.items()
+        },
+    }
+    try:
+        path.write_text(json.dumps(data, indent=2))
+    except OSError as e:
+        log.warning("Could not save checkpoint: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# GitHub helpers
+# ---------------------------------------------------------------------------
+
+def since_date(months: int) -> datetime:
+    now = datetime.now(timezone.utc)
+    month = now.month - months
+    year = now.year
+    while month <= 0:
+        month += 12
+        year -= 1
+    return datetime(year, month, 1, tzinfo=timezone.utc)
+
+
+
+def count_pushes(repo, pr_number: int) -> int:
+    """Count pushes to a PR: 1 (initial) + synchronize events."""
+    push_count = 1
+    try:
+        for event in repo.get_issue(pr_number).get_events():
+            if event.event == "synchronize":
+                push_count += 1
+    except GithubException:
+        pass
+    return push_count
+
+
+def get_reviewers(pr) -> set[str]:
+    """Return the set of logins who submitted a review on the PR."""
+    reviewers: set[str] = set()
+    try:
+        for review in pr.get_reviews():
+            if review.user:
+                reviewers.add(review.user.login)
+    except GithubException:
+        pass
+    return reviewers
+
+
+# ---------------------------------------------------------------------------
+# Collection
+# ---------------------------------------------------------------------------
+
+def collect(
+    orgs: list[str],
+    months: int,
+    calls_per_hour: int,
+    include_archived: bool = False,
+    checkpoint_path: Path | None = None,
+) -> dict[str, dict]:
+    limiter = Limiter(Rate(calls_per_hour, Duration.HOUR))
+    since = since_date(months)
+
+    integration = get_github_integration()
+    _token_g: Github | None = None
+    if integration is None:
+        _token_g = Github(auth=Auth.Token(get_github_token()), per_page=100, retry=GithubRetry())
+        log.info("Authenticating with personal access token")
+    else:
+        log.info("Authenticating as GitHub App %s", os.getenv("GITHUB_APP_ID"))
+
+    def github_for_org(org_name: str) -> Github:
+        if _token_g is not None:
+            return _token_g
+        assert integration is not None
+        installation = integration.get_org_installation(org_name)
+        return integration.get_github_for_installation(installation.id)
+
+    params = {"orgs": sorted(orgs), "months": months, "include_archived": include_archived}
+    loaded_monthly, completed_repos = (
+        checkpoint_load(checkpoint_path, params) if checkpoint_path else ({}, set())
+    )
+
+    monthly: dict[str, dict] = defaultdict(lambda: {"pr_count": 0, "push_counts": [], "authors": set(), "reviewers": set()})
+    for ym, d in loaded_monthly.items():
+        monthly[ym] = d
+
+    for org_name in orgs:
+        log.info("Fetching org: %s", org_name)
+        try:
+            g = github_for_org(org_name)
+            org = g.get_organization(org_name)
+        except GithubException as e:
+            log.error("Failed to load org %s: %s", org_name, e)
+            continue
+
+        log.info("Loading repos for %s…", org_name)
+        repos = [
+            r for r in tqdm(org.get_repos(), desc=f"{org_name}: discovering repos", unit="repo", leave=False)
+            if include_archived or not r.archived
+        ]
+        skipped = [r for r in repos if r.full_name in completed_repos]
+        pending = [r for r in repos if r.full_name not in completed_repos]
+        if skipped:
+            log.info("Skipping %d already-completed repo(s) in %s", len(skipped), org_name)
+        log.info("Found %d repo(s) to scan in %s", len(pending), org_name)
+
+        try:
+            for repo in tqdm(pending, desc=f"{org_name}: scanning repos", unit="repo"):
+                pr_bar = tqdm(desc=f"  {repo.name}", unit="PR", leave=False)
+                try:
+                    for pr in repo.get_pulls(state="all", sort="created", direction="desc"):
+                        if pr.created_at < since:
+                            break
+                        ym = pr.created_at.strftime("%Y-%m")
+                        monthly[ym]["pr_count"] += 1
+                        if pr.user:
+                            monthly[ym]["authors"].add(pr.user.login)
+                        limiter.try_acquire("github-api")
+                        monthly[ym]["push_counts"].append(count_pushes(repo, pr.number))
+                        limiter.try_acquire("github-api")
+                        monthly[ym]["reviewers"].update(get_reviewers(pr))
+                        pr_bar.update(1)
+                except GithubException as e:
+                    log.error("%s: API error — %s", repo.full_name, e)
+                finally:
+                    pr_bar.close()
+                    if pr_bar.n:
+                        log.info("  %s: %d PR(s) processed", repo.name, pr_bar.n)
+
+                completed_repos.add(repo.full_name)
+                if checkpoint_path:
+                    checkpoint_save(checkpoint_path, params, completed_repos, monthly)
+
+        except KeyboardInterrupt:
+            if checkpoint_path:
+                checkpoint_save(checkpoint_path, params, completed_repos, monthly)
+                log.warning("Interrupted — progress saved to %s. Re-run with the same arguments to resume.", checkpoint_path)
+            else:
+                log.warning("Interrupted — no checkpoint configured, progress lost.")
+            raise SystemExit(130)
+
+    # Clean up checkpoint on successful completion
+    if checkpoint_path and checkpoint_path.exists():
+        checkpoint_path.unlink()
+        log.info("Run complete — checkpoint %s removed", checkpoint_path)
+
+    return dict(monthly)
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+def stat_row(values: Sequence[int | float]) -> tuple[str, str, str, str]:
+    if not values:
+        return "-", "-", "-", "-"
+    return (
+        f"{min(values):.1f}",
+        f"{max(values):.1f}",
+        f"{statistics.median(values):.1f}",
+        f"{statistics.mean(values):.1f}",
+    )
+
+
+def print_monthly(monthly: dict) -> None:
+    table = Table(title="Monthly Statistics", show_lines=True)
+    table.add_column("Month", style="bold")
+    table.add_column("PRs", justify="right")
+    table.add_column("Total Pushes", justify="right")
+    table.add_column("Pushes/PR Min", justify="right")
+    table.add_column("Pushes/PR Max", justify="right")
+    table.add_column("Pushes/PR Median", justify="right")
+    table.add_column("Pushes/PR Mean", justify="right")
+    table.add_column("Active Devs", justify="right")
+    table.add_column("Authors", justify="right")
+    table.add_column("Reviewers", justify="right")
+
+    for ym in sorted(monthly):
+        d = monthly[ym]
+        mn, mx, med, mean = stat_row(d["push_counts"])
+        authors: set[str] = d.get("authors", set())
+        reviewers: set[str] = d.get("reviewers", set())
+        table.add_row(
+            ym,
+            str(d["pr_count"]),
+            str(sum(d["push_counts"])),
+            mn, mx, med, mean,
+            str(len(authors | reviewers)),
+            str(len(authors)),
+            str(len(reviewers)),
+        )
+
+    console.print(table)
+
+
+def print_overall(monthly: dict, months: int) -> None:
+    all_pushes = [p for d in monthly.values() for p in d["push_counts"]]
+    pr_counts = [d["pr_count"] for d in monthly.values()]
+    monthly_active = [len(d.get("authors", set()) | d.get("reviewers", set())) for d in monthly.values()]
+    monthly_authors = [len(d.get("authors", set())) for d in monthly.values()]
+    all_authors: set[str] = set().union(*(d.get("authors", set()) for d in monthly.values()))
+    all_active: set[str] = all_authors | set().union(*(d.get("reviewers", set()) for d in monthly.values()))
+
+    table = Table(title=f"Overall Statistics (past {months} months)", show_lines=True)
+    table.add_column("Metric", style="bold")
+    table.add_column("Total / Unique", justify="right")
+    table.add_column("Min", justify="right")
+    table.add_column("Max", justify="right")
+    table.add_column("Median", justify="right")
+    table.add_column("Mean", justify="right")
+
+    mn, mx, med, mean = stat_row(pr_counts)
+    table.add_row("PRs per month", str(sum(pr_counts)), mn, mx, med, mean)
+
+    mn, mx, med, mean = stat_row(all_pushes)
+    table.add_row("Pushes per PR", str(sum(all_pushes)), mn, mx, med, mean)
+
+    mn, mx, med, mean = stat_row(monthly_active)
+    table.add_row("Active devs per month", str(len(all_active)), mn, mx, med, mean)
+
+    mn, mx, med, mean = stat_row(monthly_authors)
+    table.add_row("PR authors per month", str(len(all_authors)), mn, mx, med, mean)
+
+    console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--orgs", nargs="+", required=True, metavar="ORG", help="GitHub org name(s)")
+    parser.add_argument("--months", type=int, default=3, metavar="N", help="Past months to analyze (default: 3)")
+    parser.add_argument(
+        "--calls-per-hour", type=int, default=CALLS_PER_HOUR_DEFAULT, metavar="N",
+        help=f"Max GitHub API calls per hour (default: {CALLS_PER_HOUR_DEFAULT})",
+    )
+    parser.add_argument(
+        "--include-archived", action="store_true", default=False,
+        help="Include archived repositories (excluded by default)",
+    )
+    parser.add_argument(
+        "--checkpoint", metavar="FILE", default=None,
+        help="Checkpoint file for resuming interrupted runs (default: auto-named per params; pass '' to disable)",
+    )
+    args = parser.parse_args()
+
+    if args.checkpoint == "":
+        ckpt: Path | None = None
+    elif args.checkpoint is None:
+        ckpt = checkpoint_default(args.orgs, args.months, args.include_archived)
+    else:
+        ckpt = Path(args.checkpoint)
+
+    monthly = collect(args.orgs, args.months, args.calls_per_hour, args.include_archived, ckpt)
+    console.print()
+
+    if not monthly:
+        log.warning("No PRs found in the specified time range")
+        return
+
+    print_monthly(monthly)
+    console.print()
+    print_overall(monthly, args.months)
+
+
+if __name__ == "__main__":
+    main()

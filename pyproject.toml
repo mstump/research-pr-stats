@@ -1,0 +1,19 @@
+[project]
+name = "research-pr-stats"
+version = "0.1.0"
+description = "GitHub PR and push statistics for one or more orgs"
+requires-python = ">=3.11"
+dependencies = [
+    "PyGithub>=2.5",
+    "python-dotenv>=1.0",
+    "keyring>=25.0",
+    "rich>=13.0",
+    "tqdm>=4.66",
+    "pyrate-limiter>=4.0",
+]
+
+[project.optional-dependencies]
+onepassword = ["onepassword-keyring>=0.1"]
+
+[tool.uv]
+package = false

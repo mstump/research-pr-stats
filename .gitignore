@@ -1,0 +1,21 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+.venv/
+.python-version
+
+# UV
+uv.lock
+
+# Node (markdownlint-cli2)
+node_modules/
+
+# OSX
+.DS_Store
+
+.claude/
