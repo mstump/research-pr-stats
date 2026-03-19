@@ -18,4 +18,8 @@ node_modules/
 # OSX
 .DS_Store
 
+# robots
 .claude/
+
+# state files
+.pr_stats_*.json
