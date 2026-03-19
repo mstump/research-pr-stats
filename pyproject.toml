@@ -12,8 +12,5 @@ dependencies = [
     "pyrate-limiter>=4.0",
 ]
 
-[project.optional-dependencies]
-onepassword = ["onepassword-keyring>=0.1"]
-
 [tool.uv]
 package = false

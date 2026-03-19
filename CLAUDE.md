@@ -13,9 +13,6 @@ active developers per month, with min/max/median/mean statistics broken down mon
 # Install dependencies
 uv sync
 
-# Install with 1Password keyring support
-uv sync --extra onepassword
-
 # Run the script
 uv run pr_stats.py --orgs my-org another-org --months 3
 
@@ -34,9 +31,7 @@ Single-file script ([pr_stats.py](pr_stats.py)). Key flow:
      `get_org_installation(org)` → `get_github_for_installation(id)`, allowing the script to span
      orgs with different installations. Rate limit: 15,000 req/hr per installation.
    - **Token** (fallback): `get_github_token()` checks `GITHUB_TOKEN` in `.env`, then the system
-     keyring (`KEYRING_SERVICE`/`KEYRING_FIELD`). Supported keyring backends: macOS Keychain
-     (built-in) and 1Password (`onepassword-keyring` optional extra, requires `op` CLI).
-     Rate limit: 5,000 req/hr.
+     keyring (`KEYRING_SERVICE`/`KEYRING_ACCOUNT`) via macOS Keychain. Rate limit: 5,000 req/hr.
 2. **Rate limiting** — `pyrate-limiter` (`Limiter(Rate(N, Duration.HOUR))`) throttles the two
    per-PR API calls (`count_pushes` and `get_reviewers`) via `limiter.try_acquire("github-api")`.
    `GithubRetry` handles transient errors and back-off on top of this.

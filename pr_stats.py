@@ -44,22 +44,27 @@ console = Console()
 # ---------------------------------------------------------------------------
 
 def get_github_token() -> str:
+    """Return a GitHub personal access token from env or macOS Keychain.
+
+    Checks GITHUB_TOKEN first; falls back to keyring.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT).
+    Exits with an error message if no token is found.
+    """
     token = os.getenv("GITHUB_TOKEN")
     if token:
         return token
 
     service = os.getenv("KEYRING_SERVICE", "github-pr-stats")
-    field = os.getenv("KEYRING_FIELD", "token")
-    token = keyring.get_password(service, field)
+    account = os.getenv("KEYRING_ACCOUNT", "token")
+    token = keyring.get_password(service, account)
     if token:
         return token
 
     raise SystemExit(
         "No GitHub token found.\n"
         "  Option 1: Set GITHUB_TOKEN in .env\n"
-        "  Option 2: Store in macOS Keychain, then set KEYRING_SERVICE and KEYRING_FIELD in .env\n"
-        f"  Currently looking in keychain service={service!r}, field={field!r}\n"
-        "  To store: python -c \"import keyring; keyring.set_password('github-pr-stats', 'token', 'ghp_...')\""
+        "  Option 2: Store in macOS Keychain, then set KEYRING_SERVICE and KEYRING_ACCOUNT in .env\n"
+        f"  Currently looking in keychain service={service!r}, account={account!r}\n"
+        "  To store: python -c \"import keyring; keyring.set_password('github-pr-stats', 'myusername', 'ghp_...')\""
     )
 
 
@@ -96,6 +101,7 @@ def get_github_integration() -> GithubIntegration | None:
 # ---------------------------------------------------------------------------
 
 def checkpoint_default(orgs: list[str], months: int, include_archived: bool) -> Path:
+    """Return the default checkpoint path derived from a SHA-1 hash of the run parameters."""
     key = ",".join(sorted(orgs)) + f":{months}:{include_archived}"
     h = hashlib.sha1(key.encode()).hexdigest()[:8]
     return Path(f".pr_stats_{h}.json")
@@ -130,6 +136,11 @@ def checkpoint_load(path: Path, params: dict) -> tuple[dict, set[str]]:
 
 
 def checkpoint_save(path: Path, params: dict, completed: set[str], monthly: dict) -> None:
+    """Persist current collection state to a JSON checkpoint file.
+
+    Sets are serialized as sorted lists so the file is valid JSON.
+    Silently logs a warning if the file cannot be written.
+    """
     data = {
         "params": params,
         "completed_repos": sorted(completed),
@@ -154,6 +165,7 @@ def checkpoint_save(path: Path, params: dict, completed: set[str], monthly: dict
 # ---------------------------------------------------------------------------
 
 def since_date(months: int) -> datetime:
+    """Return midnight UTC on the first day of the month that is `months` before the current month."""
     now = datetime.now(timezone.utc)
     month = now.month - months
     year = now.year
@@ -199,6 +211,21 @@ def collect(
     include_archived: bool = False,
     checkpoint_path: Path | None = None,
 ) -> dict[str, dict]:
+    """Collect PR and push statistics for the given orgs over the past `months` months.
+
+    Walks every non-archived repo in each org (or all repos when include_archived is True),
+    fetches PRs created after the since date, and for each PR records the push count and
+    reviewer logins. Results are bucketed by YYYY-MM.
+
+    Saves a checkpoint after each completed repo when checkpoint_path is provided.
+    On KeyboardInterrupt the checkpoint is saved and the process exits with code 130.
+
+    Returns a dict mapping YYYY-MM strings to dicts with keys:
+        pr_count    (int)       — number of PRs opened that month
+        push_counts (list[int]) — pushes per PR
+        authors     (set[str])  — PR author logins
+        reviewers   (set[str])  — reviewer logins
+    """
     limiter = Limiter(Rate(calls_per_hour, Duration.HOUR))
     since = since_date(months)
 
@@ -211,6 +238,11 @@ def collect(
         log.info("Authenticating as GitHub App %s", os.getenv("GITHUB_APP_ID"))
 
     def github_for_org(org_name: str) -> Github:
+        """Return a Github client scoped to the given org.
+
+        With token auth, the same client is reused for all orgs.
+        With GitHub App auth, a per-org installation client is obtained.
+        """
         if _token_g is not None:
             return _token_g
         assert integration is not None
@@ -294,6 +326,7 @@ def collect(
 # ---------------------------------------------------------------------------
 
 def stat_row(values: Sequence[int | float]) -> tuple[str, str, str, str]:
+    """Return (min, max, median, mean) as formatted strings, or ('-', '-', '-', '-') if empty."""
     if not values:
         return "-", "-", "-", "-"
     return (
@@ -305,6 +338,7 @@ def stat_row(values: Sequence[int | float]) -> tuple[str, str, str, str]:
 
 
 def print_monthly(monthly: dict) -> None:
+    """Print a rich table of per-month PR, push, and developer statistics to stdout."""
     table = Table(title="Monthly Statistics", show_lines=True)
     table.add_column("Month", style="bold")
     table.add_column("PRs", justify="right")
@@ -336,6 +370,11 @@ def print_monthly(monthly: dict) -> None:
 
 
 def print_overall(monthly: dict, months: int) -> None:
+    """Print a rich table of aggregate statistics across the full time window to stdout.
+
+    Shows total/unique counts alongside min/max/median/mean across months for PRs,
+    pushes per PR, active developers, and PR authors.
+    """
     all_pushes = [p for d in monthly.values() for p in d["push_counts"]]
     pr_counts = [d["pr_count"] for d in monthly.values()]
     monthly_active = [len(d.get("authors", set()) | d.get("reviewers", set())) for d in monthly.values()]
@@ -371,6 +410,7 @@ def print_overall(monthly: dict, months: int) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    """Parse CLI arguments, run collection, and print results."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--orgs", nargs="+", required=True, metavar="ORG", help="GitHub org name(s)")
     parser.add_argument("--months", type=int, default=3, metavar="N", help="Past months to analyze (default: 3)")

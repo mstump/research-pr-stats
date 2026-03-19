@@ -24,25 +24,14 @@ GITHUB_TOKEN=ghp_...
 **Option 2 — macOS Keychain** (leave `GITHUB_TOKEN` empty in `.env`):
 
 ```bash
-python -c "import keyring; keyring.set_password('github-pr-stats', 'token', 'ghp_...')"
+python -c "import keyring; keyring.set_password('github-pr-stats', 'myusername', 'ghp_...')"
 ```
 
-**Option 3 — 1Password** (requires the `op` CLI, signed in):
-
-```bash
-uv sync --extra onepassword
-op item create --title github-pr-stats --category login password=ghp_...
-```
-
-Set `KEYRING_SERVICE` to the item title (`github-pr-stats` by default). The token must be in the
-item's **Password** field. `onepassword-keyring` is automatically preferred over macOS Keychain
-when installed.
-
-`KEYRING_SERVICE` and `KEYRING_FIELD` are configurable in `.env` for all keyring backends.
+`KEYRING_SERVICE` and `KEYRING_ACCOUNT` are configurable in `.env`.
 
 The token needs `read:org` and `repo` scopes (classic), or Contents + Metadata read (fine-grained).
 
-**Option 4 — GitHub App** (takes precedence over all token-based options when `GITHUB_APP_ID` is
+**Option 3 — GitHub App** (takes precedence over all token-based options when `GITHUB_APP_ID` is
 set; the app must be installed on each org being queried):
 
 ```text
