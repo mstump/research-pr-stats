@@ -58,6 +58,8 @@ Single-file script ([pr_stats.py](pr_stats.py)). Key flow:
 | `--calls-per-hour N` | 4000 | API rate cap (token: 5k/hr; app: 15k/hr per installation) |
 | `--include-archived` | off | Include archived repos |
 | `--checkpoint FILE` | auto | Checkpoint path; `''` disables |
+| `--progress-every N` | 5 | Print incremental stats after every N completed repos; 0 disables |
+| `--concurrency N` | 4 | PRs processed concurrently per repo |
 
 ## Rules
 

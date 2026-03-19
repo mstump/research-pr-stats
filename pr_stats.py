@@ -13,6 +13,7 @@ import os
 import statistics
 from collections import defaultdict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,12 +21,14 @@ import keyring
 from dotenv import load_dotenv
 from github import Auth, Github, GithubException, GithubIntegration, GithubRetry
 from pyrate_limiter import Duration, Limiter, Rate
+from rich import box
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
 from tqdm import tqdm
 
 CALLS_PER_HOUR_DEFAULT = 4000
+CONCURRENCY_DEFAULT = 4
 
 load_dotenv()
 
@@ -177,15 +180,25 @@ def since_date(months: int) -> datetime:
 
 
 def count_pushes(repo, pr_number: int) -> int:
-    """Count pushes to a PR: 1 (initial) + synchronize events."""
-    push_count = 1
+    """Count distinct pushes to a PR using the timeline API.
+
+    Consecutive 'committed' timeline events belong to the same push; each new group
+    of committed events (separated by any other event) represents a separate push.
+    Falls back to 1 if the timeline cannot be fetched.
+    """
+    pushes = 0
+    in_push = False
     try:
-        for event in repo.get_issue(pr_number).get_events():
-            if event.event == "synchronize":
-                push_count += 1
+        for event in repo.get_issue(pr_number).get_timeline():
+            if event.event == "committed":
+                if not in_push:
+                    pushes += 1
+                    in_push = True
+            else:
+                in_push = False
     except GithubException:
         pass
-    return push_count
+    return max(pushes, 1)
 
 
 def get_reviewers(pr) -> set[str]:
@@ -200,6 +213,20 @@ def get_reviewers(pr) -> set[str]:
     return reviewers
 
 
+def _fetch_pr_data(repo, pr, limiter) -> tuple[str, int, str | None, set[str]]:
+    """Fetch push count and reviewers for one PR; runs in a thread-pool worker.
+
+    Returns (ym, push_count, author_login, reviewer_set).
+    """
+    ym = pr.created_at.strftime("%Y-%m")
+    author = pr.user.login if pr.user else None
+    limiter.try_acquire("github-api")
+    pushes = count_pushes(repo, pr.number)
+    limiter.try_acquire("github-api")
+    reviewers = get_reviewers(pr)
+    return ym, pushes, author, reviewers
+
+
 # ---------------------------------------------------------------------------
 # Collection
 # ---------------------------------------------------------------------------
@@ -210,6 +237,8 @@ def collect(
     calls_per_hour: int,
     include_archived: bool = False,
     checkpoint_path: Path | None = None,
+    progress_every: int = 0,
+    concurrency: int = CONCURRENCY_DEFAULT,
 ) -> dict[str, dict]:
     """Collect PR and push statistics for the given orgs over the past `months` months.
 
@@ -219,6 +248,8 @@ def collect(
 
     Saves a checkpoint after each completed repo when checkpoint_path is provided.
     On KeyboardInterrupt the checkpoint is saved and the process exits with code 130.
+
+    When progress_every > 0, prints incremental summary stats after every N completed repos.
 
     Returns a dict mapping YYYY-MM strings to dicts with keys:
         pr_count    (int)       — number of PRs opened that month
@@ -257,6 +288,7 @@ def collect(
     monthly: dict[str, dict] = defaultdict(lambda: {"pr_count": 0, "push_counts": [], "authors": set(), "reviewers": set()})
     for ym, d in loaded_monthly.items():
         monthly[ym] = d
+    repos_processed = 0
 
     for org_name in orgs:
         log.info("Fetching org: %s", org_name)
@@ -281,29 +313,47 @@ def collect(
         try:
             for repo in tqdm(pending, desc=f"{org_name}: scanning repos", unit="repo"):
                 pr_bar = tqdm(desc=f"  {repo.name}", unit="PR", leave=False)
+                executor = ThreadPoolExecutor(max_workers=concurrency)
                 try:
+                    futures = {}
                     for pr in repo.get_pulls(state="all", sort="created", direction="desc"):
                         if pr.created_at < since:
                             break
-                        ym = pr.created_at.strftime("%Y-%m")
+                        futures[executor.submit(_fetch_pr_data, repo, pr, limiter)] = pr.number
+                    for future in as_completed(futures):
+                        try:
+                            ym, pushes, author, reviewers = future.result()
+                        except Exception as e:
+                            log.error("%s: PR error — %s", repo.full_name, e)
+                            continue
                         monthly[ym]["pr_count"] += 1
-                        if pr.user:
-                            monthly[ym]["authors"].add(pr.user.login)
-                        limiter.try_acquire("github-api")
-                        monthly[ym]["push_counts"].append(count_pushes(repo, pr.number))
-                        limiter.try_acquire("github-api")
-                        monthly[ym]["reviewers"].update(get_reviewers(pr))
+                        if author:
+                            monthly[ym]["authors"].add(author)
+                        monthly[ym]["push_counts"].append(pushes)
+                        monthly[ym]["reviewers"].update(reviewers)
                         pr_bar.update(1)
                 except GithubException as e:
                     log.error("%s: API error — %s", repo.full_name, e)
+                except KeyboardInterrupt:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
                 finally:
+                    executor.shutdown(wait=True, cancel_futures=False)
                     pr_bar.close()
                     if pr_bar.n:
                         log.info("  %s: %d PR(s) processed", repo.name, pr_bar.n)
 
                 completed_repos.add(repo.full_name)
+                repos_processed += 1
                 if checkpoint_path:
                     checkpoint_save(checkpoint_path, params, completed_repos, monthly)
+                if progress_every > 0 and repos_processed % progress_every == 0:
+                    log.info("Progress update after %d repo(s):", repos_processed)
+                    console.print()
+                    print_monthly(monthly)
+                    console.print()
+                    print_overall(monthly, months)
+                    console.print()
 
         except KeyboardInterrupt:
             if checkpoint_path:
@@ -325,21 +375,24 @@ def collect(
 # Output
 # ---------------------------------------------------------------------------
 
-def stat_row(values: Sequence[int | float]) -> tuple[str, str, str, str]:
-    """Return (min, max, median, mean) as formatted strings, or ('-', '-', '-', '-') if empty."""
+def stat_row(values: Sequence[int | float]) -> tuple[str, str, str, str, str, str]:
+    """Return (min, max, median, mean, p75, p99) as formatted strings, or '-' for each if empty."""
     if not values:
-        return "-", "-", "-", "-"
+        return "-", "-", "-", "-", "-", "-"
+    sorted_vals = sorted(values)
     return (
         f"{min(values):.1f}",
         f"{max(values):.1f}",
         f"{statistics.median(values):.1f}",
         f"{statistics.mean(values):.1f}",
+        f"{statistics.quantiles(sorted_vals, n=100)[74]:.1f}",
+        f"{statistics.quantiles(sorted_vals, n=100)[98]:.1f}",
     )
 
 
 def print_monthly(monthly: dict) -> None:
     """Print a rich table of per-month PR, push, and developer statistics to stdout."""
-    table = Table(title="Monthly Statistics", show_lines=True)
+    table = Table(title="Monthly Statistics", box=box.MARKDOWN, title_justify="left")
     table.add_column("Month", style="bold")
     table.add_column("PRs", justify="right")
     table.add_column("Total Pushes", justify="right")
@@ -353,7 +406,7 @@ def print_monthly(monthly: dict) -> None:
 
     for ym in sorted(monthly):
         d = monthly[ym]
-        mn, mx, med, mean = stat_row(d["push_counts"])
+        mn, mx, med, mean, *_ = stat_row(d["push_counts"])
         authors: set[str] = d.get("authors", set())
         reviewers: set[str] = d.get("reviewers", set())
         table.add_row(
@@ -379,28 +432,28 @@ def print_overall(monthly: dict, months: int) -> None:
     pr_counts = [d["pr_count"] for d in monthly.values()]
     monthly_active = [len(d.get("authors", set()) | d.get("reviewers", set())) for d in monthly.values()]
     monthly_authors = [len(d.get("authors", set())) for d in monthly.values()]
-    all_authors: set[str] = set().union(*(d.get("authors", set()) for d in monthly.values()))
-    all_active: set[str] = all_authors | set().union(*(d.get("reviewers", set()) for d in monthly.values()))
 
-    table = Table(title=f"Overall Statistics (past {months} months)", show_lines=True)
+
+    table = Table(title=f"Overall Statistics (past {months} months)", box=box.MARKDOWN, title_justify="left")
     table.add_column("Metric", style="bold")
-    table.add_column("Total / Unique", justify="right")
     table.add_column("Min", justify="right")
     table.add_column("Max", justify="right")
     table.add_column("Median", justify="right")
     table.add_column("Mean", justify="right")
+    table.add_column("p75", justify="right")
+    table.add_column("p99", justify="right")
 
-    mn, mx, med, mean = stat_row(pr_counts)
-    table.add_row("PRs per month", str(sum(pr_counts)), mn, mx, med, mean)
+    mn, mx, med, mean, p75, p99 = stat_row(pr_counts)
+    table.add_row("PRs per month", mn, mx, med, mean, p75, p99)
 
-    mn, mx, med, mean = stat_row(all_pushes)
-    table.add_row("Pushes per PR", str(sum(all_pushes)), mn, mx, med, mean)
+    mn, mx, med, mean, p75, p99 = stat_row(all_pushes)
+    table.add_row("Pushes per PR", mn, mx, med, mean, p75, p99)
 
-    mn, mx, med, mean = stat_row(monthly_active)
-    table.add_row("Active devs per month", str(len(all_active)), mn, mx, med, mean)
+    mn, mx, med, mean, p75, p99 = stat_row(monthly_active)
+    table.add_row("Active devs per month", mn, mx, med, mean, p75, p99)
 
-    mn, mx, med, mean = stat_row(monthly_authors)
-    table.add_row("PR authors per month", str(len(all_authors)), mn, mx, med, mean)
+    mn, mx, med, mean, p75, p99 = stat_row(monthly_authors)
+    table.add_row("PR authors per month", mn, mx, med, mean, p75, p99)
 
     console.print(table)
 
@@ -426,6 +479,14 @@ def main() -> None:
         "--checkpoint", metavar="FILE", default=None,
         help="Checkpoint file for resuming interrupted runs (default: auto-named per params; pass '' to disable)",
     )
+    parser.add_argument(
+        "--progress-every", type=int, default=5, metavar="N",
+        help="Print incremental summary stats after every N completed repos (default: 5; 0 disables)",
+    )
+    parser.add_argument(
+        "--concurrency", type=int, default=CONCURRENCY_DEFAULT, metavar="N",
+        help=f"Number of PRs to process concurrently (default: {CONCURRENCY_DEFAULT})",
+    )
     args = parser.parse_args()
 
     if args.checkpoint == "":
@@ -435,7 +496,7 @@ def main() -> None:
     else:
         ckpt = Path(args.checkpoint)
 
-    monthly = collect(args.orgs, args.months, args.calls_per_hour, args.include_archived, ckpt)
+    monthly = collect(args.orgs, args.months, args.calls_per_hour, args.include_archived, ckpt, args.progress_every, args.concurrency)
     console.print()
 
     if not monthly:
